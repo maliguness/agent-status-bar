@@ -16,16 +16,34 @@ export type Run = {
   // When it last started working, and when its last turn ended (0: never).
   activeAt: number
   endedAt: number
+  // When its current turn started; null when the bar did not see it start
+  // (found running after a reload), so no made-up time is shown.
+  startedAt: number | null
+  // How long its last finished turn took, as the engine reported it.
+  tookMs: number | null
   // The model the run actually used: agent.spawn's resolved id, then the
   // API-reported model of its last turn. null until one of them is known.
   model: string | null
   // The `-m` argument of a `codex exec` command its loop ran.
   codexModel: string | null
   isBackground: boolean
-  // A permission prompt or question of this loop is open.
+  // A permission prompt or question of this loop is open, since `askingAt`.
   isAsking: boolean
+  askingAt: number | null
+  // Tool calls its loop made, the last one's short name, and when the loop
+  // last showed activity (a turn start, a tool call or its end).
+  calls: number
+  lastTool: string | null
+  lastSeenAt: number
+  // The steps of the task list the loop keeps itself, by id. Empty when it
+  // keeps none: then no progress is shown.
+  steps: Record<string, StepStatus>
+  // The first line of its last answer.
+  summary: string | null
   updatedAt: number
 }
+
+export type StepStatus = 'pending' | 'in_progress' | 'completed'
 
 // The main loop (the orchestrator).
 export type Main = {
@@ -35,6 +53,9 @@ export type Main = {
   sessionModel: string | null
   apiModel: string | null
   isAsking: boolean
+  askingAt: number | null
+  startedAt: number | null
+  tookMs: number | null
   updatedAt: number
 }
 
@@ -53,6 +74,10 @@ declare module 'claude-code' {
       configured: Shaped<Configured>
       roles: Shaped<Roles>
       isHidden: boolean
+      // The key of the one card the person opened, if any.
+      openCard: string | null
+      // Rewritten once a second while something runs, to redraw the times.
+      tick: number
     }
   }
 }

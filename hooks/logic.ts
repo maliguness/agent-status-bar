@@ -1,6 +1,6 @@
 import type { AgentInfo } from 'claude-code'
 
-import type { Configured, Main, Roles, Run, Status } from '../types'
+import type { Configured, Main, Roles, Run, Status, StepStatus } from '../types'
 
 // Slots beside the orchestrator: the bar always shows 1 + SLOTS columns.
 export const SLOTS = 4
@@ -31,6 +31,9 @@ export const INITIAL_MAIN: Main = {
   sessionModel: null,
   apiModel: null,
   isAsking: false,
+  askingAt: null,
+  startedAt: null,
+  tookMs: null,
   updatedAt: 0,
 }
 
@@ -40,11 +43,157 @@ export type DisplayStatus = Status | 'empty'
 
 export type Cell = {
   key: string
-  // Line 1: the orchestrator, or the task the run was given.
-  label: string
-  // Line 2: role (or agent type) and model.
+  // Who: the role label (or agent type), and the color that stands for it.
+  role: string
+  color: string
+  // What: the task the run was given.
+  title: string
   model: string
   status: DisplayStatus
+  // It waits on the person, not on another loop.
+  needsYou: boolean
+  // Milliseconds in the current status, or the last turn's length; null when
+  // not known.
+  timeMs: number | null
+  // Silence of a working loop, once it is long enough to mention.
+  quietMs: number | null
+  steps: { done: number; total: number } | null
+  calls: number
+  lastTool: string | null
+  summary: string | null
+}
+
+export type Bar = {
+  cells: Cell[]
+  // Active runs that found no slot.
+  hiddenActive: number
+  // No subagent has run yet: the bar is one thin line.
+  isQuiet: boolean
+}
+
+// A working loop silent for this long gets a `Quiet` note. It says only what
+// was measured: a long command is silent too.
+export const QUIET_AFTER_MS = 120_000
+
+const ORCHESTRATOR_COLOR = '#d9772b'
+
+const KNOWN_COLORS: Record<string, string> = {
+  planner: '#8b6fe8',
+  backend: '#3b82f6',
+  frontend: '#d6559b',
+  reviewer: '#149e93',
+}
+
+// Green, yellow and red are left out: they mean a status.
+const OTHER_COLORS = ['#6f7bf0', '#2b9ccf', '#a65fd0', '#a0704f', '#7c8798']
+
+// A role's color: fixed for the common labels, else picked from its name, so
+// it is the same in every session.
+export const roleColor = (role: string): string => {
+  const name = role.trim().toLowerCase()
+  const known = KNOWN_COLORS[name]
+
+  if (known) {
+    return known
+  }
+
+  let sum = 0
+
+  for (const char of name) {
+    sum = (sum * 31 + (char.codePointAt(0) ?? 0)) >>> 0
+  }
+
+  return OTHER_COLORS[sum % OTHER_COLORS.length] ?? '#7c8798'
+}
+
+// 84000 → `1:24`, 3725000 → `1:02:05`.
+export const clockText = (ms: number): string => {
+  const total = Math.max(0, Math.floor(ms / 1000))
+  const hours = Math.floor(total / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  const seconds = String(total % 60).padStart(2, '0')
+
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, '0')}:${seconds}`
+    : `${minutes}:${seconds}`
+}
+
+const record = (value: unknown): Record<string, unknown> =>
+  typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {}
+
+// A tool call in a few words: its name and, for a file tool, the file's name.
+// Never a command's text, which can hold a secret.
+export const toolText = (tool: string, input: unknown): string => {
+  const name = tool.startsWith('mcp__') ? (tool.split('__').at(-1) ?? tool) : tool
+  const fields = record(input)
+  const path = fields.file_path ?? fields.notebook_path
+  const file = typeof path === 'string' ? path.split(/[\\/]/).at(-1) : undefined
+
+  return file ? `${name} ${file}` : name
+}
+
+const isStep = (value: unknown): value is StepStatus =>
+  value === 'pending' || value === 'in_progress' || value === 'completed'
+
+// The run's own task list after one finished tool call. Only steps the loop
+// created itself count, so another loop's list is never shown as its own.
+export const nextSteps = (
+  steps: Record<string, StepStatus>,
+  tool: string,
+  input: unknown,
+  response: unknown,
+): Record<string, StepStatus> => {
+  const fields = record(input)
+
+  if (tool === 'TodoWrite' && Array.isArray(fields.todos)) {
+    return Object.fromEntries(
+      fields.todos.map((todo, index): [string, StepStatus] => {
+        const { status } = record(todo)
+
+        return [`todo-${index}`, isStep(status) ? status : 'pending']
+      }),
+    )
+  }
+
+  if (tool === 'TaskCreate') {
+    const { id } = record(record(response).task)
+
+    return typeof id === 'string' ? { ...steps, [id]: 'pending' } : steps
+  }
+
+  if (tool === 'TaskUpdate') {
+    const { taskId, status } = fields
+
+    if (typeof taskId !== 'string' || steps[taskId] === undefined) {
+      return steps
+    }
+
+    if (status === 'deleted') {
+      return Object.fromEntries(Object.entries(steps).filter(([id]) => id !== taskId))
+    }
+
+    return isStep(status) ? { ...steps, [taskId]: status } : steps
+  }
+
+  return steps
+}
+
+const MAX_SUMMARY = 200
+
+// The first line of an answer that says something, without markdown marks.
+export const summaryLine = (answer: string): string | null => {
+  for (const line of answer.split('\n')) {
+    const text = line
+      .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|>\s*|\d+\.\s+)/, '')
+      .replace(/\*\*|__|`/g, '')
+      .trim()
+
+    if (/[\p{L}\p{N}]/u.test(text)) {
+      return text.length > MAX_SUMMARY ? `${text.slice(0, MAX_SUMMARY - 1)}…` : text
+    }
+  }
+
+  return null
 }
 
 export const agentType = (type: string): string => type.trim().toLowerCase()
@@ -112,7 +261,7 @@ export const fromAgentStatus = (status: AgentInfo['status']): Status => {
 export const isLive = (status: AgentInfo['status']): boolean =>
   status === 'pending' || status === 'running' || status === 'waiting'
 
-const isActive = (run: Run): boolean =>
+export const isActive = (run: Run): boolean =>
   run.status === 'working' || run.status === 'waiting' || run.isAsking
 
 // Keeps the newest runs so the record stays small over a long session.
@@ -139,10 +288,18 @@ export const newRun = (
   status: 'working',
   activeAt: now,
   endedAt: 0,
+  startedAt: now,
+  tookMs: null,
   model: null,
   codexModel: null,
   isBackground,
   isAsking: false,
+  askingAt: null,
+  calls: 0,
+  lastTool: null,
+  lastSeenAt: now,
+  steps: {},
+  summary: null,
   updatedAt: now,
 })
 
@@ -165,6 +322,7 @@ export const reconcileRuns = (
             ...run,
             status: agent ? fromAgentStatus(agent.status) : 'idle',
             isAsking: false,
+            askingAt: null,
             endedAt: run.endedAt || now,
           }
         : run
@@ -175,6 +333,7 @@ export const reconcileRuns = (
       out[agent.id] = {
         ...newRun(agentType(agent.type), agent.description, true, now),
         status: fromAgentStatus(agent.status),
+        startedAt: null,
       }
     }
   }
@@ -247,42 +406,95 @@ export const slotRuns = (runs: Record<string, Run>): [string, Run][] =>
     })
     .slice(-SLOTS)
 
-export const buildCells = (
+const since = (at: number | null, now: number): number | null =>
+  at === null ? null : Math.max(0, now - at)
+
+// The time beside a status: how long the person has been waited on, how long
+// the turn has run, or how long the last one took.
+const timeOf = (
+  loop: Pick<Run, 'isAsking' | 'askingAt' | 'startedAt' | 'tookMs'>,
+  status: Status,
+  now: number,
+): number | null => {
+  if (loop.isAsking) {
+    return since(loop.askingAt, now)
+  }
+
+  return status === 'working' || status === 'waiting' ? since(loop.startedAt, now) : loop.tookMs
+}
+
+export const buildBar = (
   runs: Record<string, Run>,
   main: Main,
   configured: Configured,
   roles: Roles,
   isWorking: boolean,
-): Cell[] => {
+  now: number,
+): Bar => {
+  const all = Object.values(runs)
+  const status = mainStatus(main, isWorking, all)
+  const blank = { quietMs: null, steps: null, calls: 0, lastTool: null, summary: null }
+
   const orchestrator: Cell = {
+    ...blank,
     key: 'orchestrator',
-    label: 'Orchestrator',
+    role: 'Orchestrator',
+    color: ORCHESTRATOR_COLOR,
+    title: 'Main session',
     model: modelLine(main.apiModel ?? main.sessionModel, configured.main),
-    status: mainStatus(main, isWorking, Object.values(runs)),
+    status,
+    needsYou: main.isAsking,
+    timeMs: timeOf(main, status, now),
   }
 
-  const shown = slotRuns(runs).map(([id, run]): Cell => {
-    const who = roles[run.agent] ?? run.agent
-    let model = `${who} · ${modelLine(run.model, configured.agents[run.agent])}`
-
-    // Codex runs outside Claude Code: its model is only what the command
-    // the run's loop ran asked for, shown once it ran one.
-    if (run.codexModel) {
-      model = `${model} · codex ${run.codexModel}`
-    }
+  const slots = slotRuns(runs)
+  const shown = slots.map(([id, run]): Cell => {
+    const role = roles[run.agent] ?? run.agent
+    const model = modelLine(run.model, configured.agents[run.agent])
+    const steps = Object.values(run.steps)
+    const quiet = now - run.lastSeenAt
+    const isQuiet = run.status === 'working' && !run.isAsking && quiet >= QUIET_AFTER_MS
 
     return {
       key: id,
-      label: run.description.trim() || who,
-      model,
+      role,
+      color: roleColor(role),
+      title: run.description.trim() || role,
+      // Codex runs outside Claude Code: its model is only what the command
+      // the run's loop ran asked for, shown once it ran one.
+      model: run.codexModel ? `${model} · codex ${run.codexModel}` : model,
       status: run.isAsking ? 'waiting' : run.status,
+      needsYou: run.isAsking || run.status === 'waiting',
+      timeMs: timeOf(run, run.status, now),
+      quietMs: isQuiet ? quiet : null,
+      steps:
+        steps.length > 0
+          ? { done: steps.filter(step => step === 'completed').length, total: steps.length }
+          : null,
+      calls: run.calls,
+      lastTool: run.lastTool,
+      summary: run.summary,
     }
   })
 
   const empty = Array.from(
     { length: SLOTS - shown.length },
-    (_, index): Cell => ({ key: `empty-${index}`, label: '—', model: '', status: 'empty' }),
+    (_, index): Cell => ({
+      ...blank,
+      key: `empty-${index}`,
+      role: '',
+      color: 'inactive',
+      title: '—',
+      model: '',
+      status: 'empty',
+      needsYou: false,
+      timeMs: null,
+    }),
   )
 
-  return [orchestrator, ...empty, ...shown]
+  return {
+    cells: [orchestrator, ...empty, ...shown],
+    hiddenActive: all.filter(isActive).length - slots.filter(([, run]) => isActive(run)).length,
+    isQuiet: all.length === 0,
+  }
 }

@@ -1,27 +1,32 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { Configured, Roles, Run } from '../types'
 import {
   INITIAL_MAIN,
   agentType,
-  buildCells,
+  buildBar,
+  clockText,
   codexModel,
   frontmatterModel,
+  isActive,
   newRun,
+  nextSteps,
   prune,
   reconcileRuns,
   parseRoles,
   rolesFromClaudeMd,
+  summaryLine,
+  toolText,
   turnStatus,
 } from './logic'
 import type { Cell, DisplayStatus } from './logic'
 
 // Change a tag when that value's fields change: it declines what an earlier
 // version stored, which outlives a reload.
-const runs = atom({ plugin: 'agent-status-bar', key: 'runs' } as const, {}, { shape: 'runs-3' })
+const runs = atom({ plugin: 'agent-status-bar', key: 'runs' } as const, {}, { shape: 'runs-4' })
 const main = atom({ plugin: 'agent-status-bar', key: 'main' } as const, INITIAL_MAIN, {
-  shape: 'main-1',
+  shape: 'main-2',
 })
 const configured = atom(
   { plugin: 'agent-status-bar', key: 'configured' } as const,
@@ -32,6 +37,8 @@ const roles = atom({ plugin: 'agent-status-bar', key: 'roles' } as const, {}, {
   shape: 'roles-2',
 })
 const isHidden = atom({ plugin: 'agent-status-bar', key: 'isHidden' } as const, false)
+const openCard = atom({ plugin: 'agent-status-bar', key: 'openCard' } as const, null)
+const tick = atom({ plugin: 'agent-status-bar', key: 'tick' } as const, 0)
 
 const COMMAND = 'agent-bar'
 
@@ -134,6 +141,7 @@ const patchRun = async (
     const base: Run = current[agentId] ?? {
       ...newRun(known.agent, known.description, known.isBackground, now),
       status: 'idle',
+      startedAt: null,
     }
 
     return prune({ ...current, [agentId]: { ...base, ...patch(base, now), updatedAt: now } })
@@ -146,8 +154,11 @@ const setAsking = async (
   isAsking: boolean,
 ): Promise<void> => {
   if (agentId === undefined) {
+    const now = await $.clock.now()
     await update($, main, current =>
-      current.isAsking === isAsking ? current : { ...current, isAsking },
+      current.isAsking === isAsking
+        ? current
+        : { ...current, isAsking, askingAt: isAsking ? now : null },
     )
 
     return
@@ -157,7 +168,58 @@ const setAsking = async (
     return
   }
 
-  await patchRun($, agentId, () => ({ isAsking }))
+  await patchRun($, agentId, (_, now) => ({ isAsking, askingAt: isAsking ? now : null }))
+}
+
+// Every tool but those that run an agent loop inside their call.
+const NOT_A_LOOP = /^(?!(?:Agent|Task|Skill|Workflow)$)/
+
+const countCall = ($: EngineInterface, agentId: string, tool: string, input: unknown) =>
+  patchRun($, agentId, (run, now) => ({
+    calls: run.calls + 1,
+    lastTool: toolText(tool, input),
+    lastSeenAt: now,
+  }))
+
+// A tool call of a subagent ended: the loop is alive and asks nothing now.
+const endCall = ($: EngineInterface, agentId: string | undefined, steps?: (run: Run) => Run['steps']) =>
+  agentId === undefined
+    ? setAsking($, undefined, false)
+    : patchRun($, agentId, (run, now) => ({
+        isAsking: false,
+        askingAt: null,
+        lastSeenAt: now,
+        steps: steps ? steps(run) : run.steps,
+      }))
+
+// Redraws the times once a second, only while a loop runs: the timer stops
+// itself at the first beat that finds none.
+let timer: Timer | null = null
+// Counts the starts, so a beat that read the state before one never stops the
+// timer that start relies on.
+let starts = 0
+
+const keepTime = ($: EngineInterface): void => {
+  starts += 1
+
+  if (timer) {
+    return
+  }
+
+  const mine = $.clock.every(1000, () => {
+    void quietly(async () => {
+      const seen = starts
+      const [stored, mainState] = await Promise.all([read($, runs), read($, main)])
+
+      if (seen === starts && mainState.status !== 'working' && !Object.values(stored).some(isActive)) {
+        mine.cancel()
+        timer = timer === mine ? null : timer
+      }
+
+      await update($, tick, count => count + 1)
+    })
+  })
+  timer = mine
 }
 
 const STATUS_LOOK: Record<DisplayStatus, { glyph: string; color: string; text: string }> = {
@@ -198,9 +260,11 @@ export const register: Register = (on, options) => {
         ...current,
         status: current.status === 'working' || current.status === 'waiting' ? 'idle' : current.status,
         isAsking: false,
+        askingAt: null,
         sessionModel,
         apiModel: sessionModel === current.sessionModel ? current.apiModel : null,
       }))
+      keepTime($)
     })
 
     return next(e)
@@ -210,7 +274,15 @@ export const register: Register = (on, options) => {
     if (e.reason === 'clear') {
       await quietly(async () => {
         await update($, runs, () => ({}))
-        await update($, main, current => ({ ...current, status: 'idle', isAsking: false }))
+        await update($, openCard, () => null)
+        await update($, main, current => ({
+          ...current,
+          status: 'idle' as const,
+          isAsking: false,
+          askingAt: null,
+          startedAt: null,
+          tookMs: null,
+        }))
       })
     }
 
@@ -253,6 +325,7 @@ export const register: Register = (on, options) => {
 
         return prune({ ...current, [agentId]: run })
       })
+      keepTime($)
       await learnAgentModel($, agent)
     })
 
@@ -265,8 +338,14 @@ export const register: Register = (on, options) => {
         await patchRun($, e.agentId, (_, now) => ({
           status: 'working',
           isAsking: false,
+          askingAt: null,
           activeAt: now,
+          startedAt: now,
+          lastSeenAt: now,
+          tookMs: null,
+          summary: null,
         }))
+        keepTime($)
 
         return
       }
@@ -274,13 +353,17 @@ export const register: Register = (on, options) => {
       const [sessionModel, now] = await Promise.all([$.session.model(), $.clock.now()])
       await update($, main, current => ({
         ...current,
-        status: 'working',
+        status: 'working' as const,
         isAsking: false,
+        askingAt: null,
+        startedAt: now,
+        tookMs: null,
         sessionModel,
         // A /model switch: the last turn's API model is no longer current.
         apiModel: sessionModel === current.sessionModel ? current.apiModel : null,
         updatedAt: now,
       }))
+      keepTime($)
     })
 
     return next(e)
@@ -295,8 +378,11 @@ export const register: Register = (on, options) => {
         await patchRun($, e.agentId, (run, now) => ({
           status,
           isAsking: false,
+          askingAt: null,
           model: apiModel ?? run.model,
           endedAt: now,
+          tookMs: e.durationMs,
+          summary: summaryLine(e.answer),
         }))
 
         return
@@ -307,6 +393,8 @@ export const register: Register = (on, options) => {
         ...current,
         status,
         isAsking: false,
+        askingAt: null,
+        tookMs: e.durationMs,
         apiModel: apiModel ?? current.apiModel,
         updatedAt: now,
       }))
@@ -322,20 +410,43 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // A subagent's tool calls, as they start: counted, and named by tool. The
+  // tools that run a loop of their own are left out, since that loop's start
+  // skips the hooks its call is nested in; they count when they end.
+  on('tool.call', { tool: NOT_A_LOOP }, async ($, e, next) => {
+    const { agentId } = e
+
+    if (agentId !== undefined) {
+      await quietly(() => countCall($, agentId, e.tool, e))
+    }
+
+    return next(e)
+  })
+
   on('classic.PostToolUse', async ($, e, next) => {
-    await quietly(() => setAsking($, e.agent_id, false))
+    const { agent_id: agentId } = e
+
+    if (agentId !== undefined && !NOT_A_LOOP.test(e.tool_name)) {
+      await quietly(() => countCall($, agentId, e.tool_name, e.tool_input))
+    }
+
+    await quietly(() =>
+      endCall($, e.agent_id, run =>
+        nextSteps(run.steps, e.tool_name, e.tool_input, e.tool_response),
+      ),
+    )
 
     return next(e)
   })
 
   on('classic.PostToolUseFailure', async ($, e, next) => {
-    await quietly(() => setAsking($, e.agent_id, false))
+    await quietly(() => endCall($, e.agent_id))
 
     return next(e)
   })
 
   on('classic.PermissionDenied', async ($, e, next) => {
-    await quietly(() => setAsking($, e.agent_id, false))
+    await quietly(() => endCall($, e.agent_id))
 
     return next(e)
   })
@@ -371,53 +482,146 @@ export const register: Register = (on, options) => {
       return next(e)
     }
 
-    const [stored, mainState, models, mapped] = await Promise.all([
+    const [stored, mainState, models, mapped, open, now] = await Promise.all([
       read($, runs),
       read($, main),
       read($, configured),
       read($, roles),
+      read($, openCard),
+      $.clock.now(),
+      // Read to be drawn again at each beat.
+      read($, tick),
     ])
-    const cells = buildCells(stored, mainState, models, mapped, e.props.isWorking)
-    const { Box, Text } = $.ui.resolve(e)
+    const bar = buildBar(stored, mainState, models, mapped, e.props.isWorking, now)
+    const { Box, Button, Text } = $.ui.resolve(e)
+    // A terminal cell is too coarse for frames and tints: columns alone there.
+    const isTerminal = e.surface === 'terminal'
     const isNarrow = e.props.bodyColumns < 60
 
-    const column = (cell: Cell) => {
+    // `Working · 1:24`, `3/5 · 1:24`, `Quiet 2m · 4:10`, `Done · 3:07`.
+    const statusText = (cell: Cell, isOpen: boolean): string => {
+      const steps = cell.steps && cell.status === 'working' ? `${cell.steps.done}/${cell.steps.total}` : null
+      const quiet = cell.quietMs === null ? null : `Quiet ${Math.floor(cell.quietMs / 60_000)}m`
+      const word = quiet ?? (isOpen ? null : steps) ?? STATUS_LOOK[cell.status].text
+      const time = cell.timeMs === null ? null : clockText(cell.timeMs)
+
+      return (isNarrow && time ? [time] : [word, time]).filter(Boolean).join(' · ')
+    }
+
+    if (bar.isQuiet) {
+      const [cell] = bar.cells
+
+      return cell ? (
+        <Box flexDirection="row" paddingX={1}>
+          <Text size="caption" dimColor tabular wrap="truncate-end">
+            <Text color={STATUS_LOOK[cell.status].color}>{STATUS_LOOK[cell.status].glyph}</Text>{' '}
+            <Text color={cell.color}>{cell.role}</Text>
+            {` · ${cell.model} · ${statusText(cell, false)}`}
+          </Text>
+        </Box>
+      ) : (
+        next(e)
+      )
+    }
+
+    const card = (cell: Cell) => {
       const look = STATUS_LOOK[cell.status]
-      const isOff = cell.status === 'empty'
+      const isEmpty = cell.status === 'empty'
+      const isLit = cell.status === 'working' || cell.status === 'waiting'
+      const isOpen = cell.key === open
+      const edge =
+        cell.needsYou
+          ? 'warning'
+          : cell.status === 'error'
+            ? 'error'
+            : isOpen
+              ? cell.color
+              : 'promptBorder'
+      const frame = isTerminal
+        ? {}
+        : {
+            borderStyle: 'round',
+            borderColor: edge,
+            paddingX: 1,
+            ...(isLit ? { backgroundColor: `${cell.color}22` } : {}),
+          }
+      const calls = cell.calls > 0 ? `${cell.calls} ${cell.calls === 1 ? 'call' : 'calls'}` : null
+      const who = [cell.model, isOpen ? calls : null].filter(Boolean).join(' · ')
+      const detail = isOpen ? (isLit ? cell.lastTool : cell.summary) : null
+      const share = cell.steps ? Math.round((cell.steps.done / cell.steps.total) * 100) : 0
+
+      const face = (
+        <Box flexDirection="column" width="100%" minWidth={0} {...frame}>
+          <Text size="caption" wrap="truncate-end">
+            <Text color={cell.color}>{cell.role || ' '}</Text>
+            <Text dimColor>{who ? ` · ${who}` : ''}</Text>
+          </Text>
+          <Text weight="semibold" dimColor={isEmpty} wrap="truncate-end">
+            {cell.title}
+          </Text>
+          <Box flexDirection="row" columnGap={1} alignItems="center" minWidth={0}>
+            <Text size="caption" tabular wrap="truncate-end">
+              <Text color={look.color}>{look.glyph}</Text>
+              <Text dimColor>{isEmpty ? '' : ` ${statusText(cell, isOpen)}`}</Text>
+            </Text>
+            {isOpen && cell.steps ? (
+              <Box width={12} flexShrink={0} height={isTerminal ? 1 : 0.3} backgroundColor="promptBorder">
+                <Box width={`${share}%`} height={isTerminal ? 1 : 0.3} backgroundColor={cell.color} />
+              </Box>
+            ) : null}
+            {isOpen && cell.steps ? (
+              <Text size="caption" dimColor tabular>
+                {`${cell.steps.done}/${cell.steps.total} steps`}
+              </Text>
+            ) : null}
+            {detail ? (
+              <Box flexGrow={1} flexShrink={1} width={0} minWidth={0}>
+                <Text size="caption" dimColor wrap="truncate-end">
+                  {detail}
+                </Text>
+              </Box>
+            ) : null}
+          </Box>
+        </Box>
+      )
 
       return (
-        <Box key={cell.key} flexDirection="column" flexGrow={1} flexShrink={1} width={0} minWidth={0}>
-          <Text weight="semibold" dimColor={isOff} wrap="truncate-end">
-            {cell.label}
-          </Text>
-          <Text size="caption" dimColor wrap="truncate-end">
-            {cell.model || ' '}
-          </Text>
-          <Text size="caption" dimColor={isOff} wrap="truncate-end">
-            <Text color={look.color}>{look.glyph}</Text>
-            {isNarrow ? '' : ` ${look.text}`}
-          </Text>
+        <Box
+          key={`slot-${cell.key}`}
+          flexDirection="column"
+          flexGrow={isOpen ? 4 : 1}
+          flexShrink={1}
+          width={0}
+          minWidth={0}
+        >
+          {isEmpty ? (
+            face
+          ) : (
+            <Button
+              key={`card-${cell.key}`}
+              plain
+              label={`${cell.role}: ${cell.title}, ${look.text}`}
+              onPress={() => update($, openCard, key => (key === cell.key ? null : cell.key))}
+            >
+              {face}
+            </Button>
+          )}
         </Box>
       )
     }
 
-    const bar = (
-      <Box flexDirection="row" columnGap={1} paddingX={1}>
-        {cells.flatMap((cell, index) =>
-          index === 0
-            ? [column(cell)]
-            : [
-                <Box key={`sep-${cell.key}`} flexDirection="column" flexShrink={0}>
-                  <Text dimColor>│</Text>
-                  <Text dimColor>│</Text>
-                  <Text dimColor>│</Text>
-                </Box>,
-                column(cell),
-              ],
-        )}
+    const [orchestrator, ...slots] = bar.cells
+
+    return (
+      <Box flexDirection="row" columnGap={1} alignItems="center" paddingX={isTerminal ? 1 : 0}>
+        {orchestrator ? card(orchestrator) : null}
+        {bar.hiddenActive > 0 ? (
+          <Box key="hidden-active" flexShrink={0}>
+            <Text size="caption" dimColor>{`+${bar.hiddenActive}`}</Text>
+          </Box>
+        ) : null}
+        {slots.map(card)}
       </Box>
     )
-
-    return bar
   })
 }
