@@ -1,0 +1,15 @@
+{
+  "name": "agent-status-bar",
+  "version": "0.1.0",
+  "description": "Compact live bar above the prompt: the orchestrator and this session's newest subagent runs, named by their task, with role, real model and status.",
+  "types": "./types/index.d.ts",
+  "license": "MIT",
+  "userConfig": {
+    "roles": {
+      "type": "string",
+      "title": "Role labels",
+      "description": "Optional. Label each subagent type, e.g. \"Planner = planner-agent, Backend = api-agent\". Empty: read the \"Roles map to agents:\" line of ~/.claude/CLAUDE.md, or show each agent's type.",
+      "default": ""
+    }
+  }
+}
